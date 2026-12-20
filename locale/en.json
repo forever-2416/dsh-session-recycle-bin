@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Session Recycle Bin",
+    "description": "Keep deleted sessions in a recycle bin where you can restore or permanently delete them. Sessions left untouched for 30 days are cleaned up automatically."
+  }
+}
