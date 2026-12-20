@@ -1,113 +1,161 @@
-import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
 import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
 import vm from 'node:vm'
 
-const source = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8')
-const HIDE_STYLE_ID = 'dsh-session-recycle-bin-hide-trashed'
+const source = fs.readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+const returnLine = "      return { inject: ['slots', 'locale', 'contextMenus', 'workspaces', 'sessions'], apply: apply }"
 
-function bootClient(options = {}) {
+function loadClient() {
   let definition
-  let items = []
-  const styles = new Map()
-  const windowListeners = new Map()
-  const cleanups = []
-  let menuRegistration
-
-  const document = {
-    visibilityState: 'visible',
-    head: { appendChild(element) { styles.set(element.id, element) } },
-    getElementById(id) { return styles.get(id) || null },
-    createElement() {
-      return {
-        attributes: {},
-        id: '',
-        textContent: '',
-        setAttribute(name, value) { this.attributes[name] = value },
-        remove() { styles.delete(this.id) },
-      }
-    },
-    addEventListener() {},
-    removeEventListener() {},
-  }
-  const window = {
-    __ModuleLoader__: { load(value) { definition = value } },
-    addEventListener(name, listener) { windowListeners.set(name, listener) },
-    removeEventListener(name) { windowListeners.delete(name) },
-  }
   const sandbox = {
-    window,
-    document,
+    window: { __ModuleLoader__: { load(value) { definition = value } } },
     console,
-    setInterval() { return 1 },
-    clearInterval() {},
-    async fetch(_url, init) {
-      const request = JSON.parse(init.body)
-      if (request.action === 'list') {
-        return { ok: true, json: async () => ({ ok: true, items, retentionDays: 30, now: Date.now() }) }
-      }
-      return { ok: true, json: async () => ({ ok: true }) }
-    },
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
   }
-  if (options.cssEscape !== false) {
-    sandbox.CSS = { escape(value) { return value.replace(/:/g, '\\:') } }
-  }
-  vm.createContext(sandbox)
-  vm.runInContext(source, sandbox)
-
-  const loaded = definition.factory((name) => {
+  const instrumented = source.replace(
+    returnLine,
+    "      globalThis.__srbTest = { createStore: createStore };\n" + returnLine,
+  )
+  assert.notEqual(instrumented, source, 'test instrumentation must find the plugin return line')
+  vm.runInNewContext(instrumented, sandbox, { filename: 'client.js' })
+  assert.ok(definition)
+  const plugin = definition.factory(name => {
     assert.equal(name, 'react')
     return {}
   })
-  loaded.apply({
-    locale: { bind: () => (key) => key, register: () => () => {} },
-    effect(setup) {
-      const cleanup = setup()
-      if (typeof cleanup === 'function') cleanups.push(cleanup)
-    },
-    slots: { register: () => () => {}, inject() {} },
-    contextMenus: { register(value) { menuRegistration = value; return () => {} } },
-  })
-
-  return {
-    style: () => document.getElementById(HIDE_STYLE_ID),
-    hiddenCss: () => document.getElementById(HIDE_STYLE_ID)?.textContent || '',
-    setItems(next) { items = next },
-    async sync() {
-      windowListeners.get('focus')?.()
-      await new Promise((resolve) => setImmediate(resolve))
-    },
-    menuRegistration: () => menuRegistration,
-    dispose() { for (const cleanup of cleanups.reverse()) cleanup() },
-  }
+  return { plugin, sandbox }
 }
 
-test('the client hides recycle-bin sessions even in the show-archived sidebar mode, and reveals them again after restore', async () => {
-  const client = bootClient()
-  try {
-    await client.sync()
-    assert.equal(client.hiddenCss(), '')
+function item(sessionId, title = sessionId) {
+  return { sessionId, title, deletedAt: 100, expiresAt: 200 }
+}
 
-    client.setItems([{ sessionId: 'session-abc' }])
-    await client.sync()
-    assert.equal(client.hiddenCss(), '[data-row-key="session\\:session-abc"]{display:none!important}')
-
-    client.setItems([])
-    await client.sync()
-    assert.equal(client.hiddenCss(), '')
-  } finally {
-    client.dispose()
+function fakeRpc(sandbox, responses) {
+  const actions = []
+  sandbox.fetch = async (url, init) => {
+    assert.equal(url, '/_dsh-session-recycle-bin/api')
+    assert.equal(init.method, 'POST')
+    const action = JSON.parse(init.body).action
+    actions.push(action)
+    const next = responses.shift()
+    assert.ok(next, 'unexpected RPC: ' + action)
+    if (next instanceof Error) throw next
+    return { ok: true, status: 200, json: async () => next }
   }
-  assert.equal(client.style(), null)
+  return actions
+}
+
+test('client plugin injects the official workspace and session services for reconciliation', () => {
+  const { plugin } = loadClient()
+  assert.deepEqual(Array.from(plugin.inject), ['slots', 'locale', 'contextMenus', 'workspaces', 'sessions'])
+  assert.equal(typeof plugin.apply, 'function')
 })
 
-test('the trashed-session selector escapes quotes and backslashes when CSS.escape is unavailable', async () => {
-  const client = bootClient({ cssEscape: false })
-  try {
-    client.setItems([{ sessionId: 'a"b\\c' }, { title: 'no session id' }])
-    await client.sync()
-    assert.equal(client.hiddenCss(), '[data-row-key="session:a\\"b\\\\c"]{display:none!important}')
-  } finally {
-    client.dispose()
-  }
+test('purge notifies the official workspace model and leaves a restored item alone', async () => {
+  const { sandbox } = loadClient()
+  const a = item('session-a')
+  const actions = fakeRpc(sandbox, [
+    { ok: true, items: [], retentionDays: 30, now: 10 },
+    { ok: true, items: [a], retentionDays: 30, now: 11 },
+    { ok: true },
+    { ok: true, items: [], retentionDays: 30, now: 12 },
+    { ok: true },
+    { ok: true, items: [a], retentionDays: 30, now: 13 },
+  ])
+  const reconciled = []
+  let sessionRefreshes = 0
+  let failRefresh = true
+  const store = sandbox.__srbTest.createStore(async sessionId => { reconciled.push(sessionId) }, async () => {
+    sessionRefreshes += 1
+    if (failRefresh) {
+      failRefresh = false
+      throw new Error('temporary session RPC failure')
+    }
+  })
+
+  await store.refresh({ quiet: true })
+  assert.equal(sessionRefreshes, 1)
+  await store.refresh({ quiet: true })
+  assert.equal(sessionRefreshes, 2)
+  assert.equal(store.getState().items.length, 1)
+  assert.deepEqual(reconciled, [])
+
+  await store.mutate('purge', { sessionId: a.sessionId })
+  assert.deepEqual(Array.from(reconciled), ['session-a'])
+  assert.equal(store.getState().items.length, 0)
+  assert.equal(sessionRefreshes, 3)
+
+  await store.mutate('restore', { sessionId: a.sessionId })
+  assert.deepEqual(Array.from(reconciled), ['session-a'])
+  assert.equal(store.getState().items.length, 1)
+  assert.equal(sessionRefreshes, 4)
+  assert.deepEqual(actions, ['list', 'list', 'purge', 'list', 'restore', 'list'])
+})
+
+test('session-list refresh is retried when it fails and does not replace a successful bin load', async () => {
+  const { sandbox } = loadClient()
+  fakeRpc(sandbox, [
+    { ok: true, items: [], retentionDays: 30, now: 10 },
+    { ok: true, items: [], retentionDays: 30, now: 11 },
+  ])
+  let attempts = 0
+  const store = sandbox.__srbTest.createStore(null, async () => {
+    attempts += 1
+    if (attempts === 1) throw new Error('temporary session RPC failure')
+  })
+  await store.refresh({ quiet: true })
+  assert.equal(store.getState().error, null)
+  assert.equal(store.getState().loaded, true)
+  assert.equal(attempts, 1)
+  await store.refresh({ quiet: true })
+  assert.equal(attempts, 2)
+})
+
+test('any disappeared bin entry reconciles, including automatic expiry, and failures retry', async () => {
+  const { sandbox } = loadClient()
+  const a = item('session-a')
+  const b = item('session-b')
+  const c = item('session-c')
+  fakeRpc(sandbox, [
+    { ok: true, items: [], retentionDays: 30, now: 10 },
+    { ok: true, items: [a, b], retentionDays: 30, now: 11 },
+    { ok: true, items: [b], retentionDays: 30, now: 12 },
+    { ok: true, items: [b], retentionDays: 30, now: 13 },
+    { ok: true, items: [b, c], retentionDays: 30, now: 14 },
+    { ok: true, items: [b], retentionDays: 30, now: 15 },
+    { ok: true, items: [b], retentionDays: 30, now: 16 },
+  ])
+  const reconciled = []
+  let failA = true
+  const store = sandbox.__srbTest.createStore(async sessionId => {
+    reconciled.push(sessionId)
+    if (sessionId === 'session-a' && failA) {
+      failA = false
+      throw new Error('temporary workspace RPC failure')
+    }
+  })
+
+  await store.refresh({ quiet: true })
+  await store.refresh({ quiet: true })
+  // A vanished without a mutate() call (for example, automatic expiry).
+  await store.refresh({ quiet: true })
+  assert.deepEqual(Array.from(reconciled), ['session-a'])
+  assert.equal(store.getState().items.length, 1)
+  assert.equal(store.getState().error, null)
+
+  // A failed reconciliation does not turn a successful list into an error and retries later.
+  await store.refresh({ quiet: true })
+  assert.deepEqual(Array.from(reconciled), ['session-a', 'session-a'])
+
+  // Newly added entries are never unarchived; only the one that vanished is.
+  await store.refresh({ quiet: true })
+  assert.deepEqual(Array.from(reconciled), ['session-a', 'session-a'])
+  await store.refresh({ quiet: true })
+  assert.deepEqual(Array.from(reconciled), ['session-a', 'session-a', 'session-c'])
+  await store.refresh({ quiet: true })
+  assert.deepEqual(Array.from(reconciled), ['session-a', 'session-a', 'session-c'])
 })

@@ -32,6 +32,7 @@ dsh plugin add github:forever-2416/dsh-session-recycle-bin
 - 每条记录显示会话标题、删除日期和剩余保留天数。
 - **恢复**：把会话放回原来的位置，并恢复删除前的置顶状态。
 - **彻底删除**：二次确认后永久移除，无法撤销。
+- 恢复或彻底删除后，插件会同步 Harness 的官方工作区模型和会话列表。彻底删除会从当前窗口的会话列表里移除该条目，不会在「未分组」里留下删不掉的“幽灵会话”；即使侧栏开着「显示已归档」也一样。
 
 ### 自动清理
 
@@ -52,7 +53,7 @@ dsh plugin add github:forever-2416/dsh-session-recycle-bin
 ## 数据与权限
 
 - 回收站索引：`$DSH_HOME/storages/session-recycle-bin.json`（未设置 `DSH_HOME` 时为 `~/.dsh`）。
-- 插件在 Harness 进程内运行，只使用 Harness 提供的 `workspaceRegistry`、`agents`、`sessionPersistence`、`sessionProjectionCache` 和 `webServer` 服务读取/操作本机会话。
+- 插件在 Harness 进程内运行，宿主端只使用 Harness 提供的 `workspaceRegistry`、`agents`、`sessionPersistence`、`sessionProjectionCache` 和 `webServer` 服务读取/操作本机会话；界面端只调用官方 `workspaces` 与 `sessions` 客户端模型来同步归档状态和会话列表。
 - 界面通过同源 `POST /_dsh-session-recycle-bin/api` 调用插件，沿用 Harness 自身的路由鉴权，默认拒绝匿名请求。
 - 接口只接受 `list`、`trash`、`restore`、`purge` 四种 JSON 操作，并校验会话 ID。
 - 插件本身不发起外部网络请求，不收集或上传遥测。
@@ -67,7 +68,7 @@ npm test
 npm pack --dry-run
 ```
 
-测试覆盖：30 天清理策略与定时器、归档/恢复/置顶状态的保存、只卸载目标任务、投影缓存异步回写竞态、永久删除的磁盘清理、失败重试、索引损坏保护、显示已归档视图下的回收站隐藏/恢复显示及 HTTP 接口。
+测试覆盖：30 天清理策略与定时器、归档/恢复/置顶状态的保存、只卸载目标任务、投影缓存异步回写竞态、永久删除的磁盘清理、失败重试、索引损坏保护、显示已归档视图下的回收站隐藏/恢复显示、回收站操作后的侧栏归档/会话列表同步及 HTTP 接口。
 
 ## 许可证
 
