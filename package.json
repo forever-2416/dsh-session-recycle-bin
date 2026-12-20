@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-recycle-bin",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "A 30-day session recycle bin for DeepSeek Harness: delete sessions from the three-dot menu, then restore or permanently delete them in Settings.",
   "license": "MIT",
   "author": "forever-2416",
